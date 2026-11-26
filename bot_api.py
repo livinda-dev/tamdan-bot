@@ -188,48 +188,17 @@ def telegram_webhook(update: dict):
     if cmd_lower.startswith("/start"):
         parts = raw_text.split(" ", 1)
 
-        # Check if user is already linked
-        try:
-            existing_user = (
-                supabase.table("users")
-                .select("phone_number")
-                .eq("chat_id", str(chat_id))
-                .maybe_single()
-                .execute()
-            )
-
-            if existing_user and existing_user.data:
-                # User already linked
-                requests.post(
-                    f"{TELEGRAM_API_URL}/sendMessage",
-                    json={
-                        "chat_id": chat_id,
-                        "text": (
-                            f"✅ You're already connected to TAMDAN!\n\n"
-                            f"Linked phone number: {existing_user.data['phone_number']}\n\n"
-                            f"You'll receive news updates here automatically.\n\n"
-                            f"Daily news will be sent to you at 7:00 AM every day based on your selected topics.\n\n"
-                            "Thank you for using TAMDAN."
-                        ),
-                    },
-                    timeout=10,
-                )
-                return {"status": "already_linked"}
-        except Exception as e:
-            print(f"Error checking existing user: {e}")
-
         if len(parts) == 2:
             token_or_phone = parts[1].strip()
 
-            # Try token-based linking first (automatic from website)
-            if len(token_or_phone) == 64:  # hex token is 64 chars
+            # Case A: Token-based linking (generated from website)
+            if len(token_or_phone) == 64:
                 try:
-                    # Verify token
+                    # Look up the token
                     token_result = (
                         supabase.table("telegram_tokens")
                         .select("*")
                         .eq("token", token_or_phone)
-                        .eq("used", False)
                         .maybe_single()
                         .execute()
                     )
@@ -239,13 +208,33 @@ def telegram_webhook(update: dict):
                             f"{TELEGRAM_API_URL}/sendMessage",
                             json={
                                 "chat_id": chat_id,
-                                "text": "❌ Invalid or expired link. Please try again from the website.",
+                                "text": (
+                                    "❌ <b>Invalid Connection Link</b>\n\n"
+                                    "This connection link was not found. Please click <b>Connect Telegram</b> on the website to generate a fresh link."
+                                ),
+                                "parse_mode": "HTML",
                             },
                             timeout=10,
                         )
                         return {"status": "invalid_token"}
 
                     token_data = token_result.data
+
+                    # Check if already used
+                    if token_data.get("used"):
+                        requests.post(
+                            f"{TELEGRAM_API_URL}/sendMessage",
+                            json={
+                                "chat_id": chat_id,
+                                "text": (
+                                    "⚠️ <b>Link Already Used</b>\n\n"
+                                    "This connection link has already been used. Please click <b>Connect Telegram</b> on the website to generate a fresh link."
+                                ),
+                                "parse_mode": "HTML",
+                            },
+                            timeout=10,
+                        )
+                        return {"status": "token_already_used"}
 
                     # Check expiration
                     expires_at = datetime.fromisoformat(token_data["expires_at"].replace("Z", "+00:00"))
@@ -254,7 +243,11 @@ def telegram_webhook(update: dict):
                             f"{TELEGRAM_API_URL}/sendMessage",
                             json={
                                 "chat_id": chat_id,
-                                "text": "❌ Link expired. Please generate a new one from the website.",
+                                "text": (
+                                    "⌛ <b>Link Expired</b>\n\n"
+                                    "This connection link has expired (links are valid for 15 minutes). Please generate a fresh link from the website."
+                                ),
+                                "parse_mode": "HTML",
                             },
                             timeout=10,
                         )
@@ -262,10 +255,74 @@ def telegram_webhook(update: dict):
 
                     phone_number = token_data["phone_number"]
 
-                    # Mark token as used
-                    supabase.table("telegram_tokens").update({"used": True}).eq(
-                        "token", token_or_phone
-                    ).execute()
+                    # Verify that this phone number exists in users table
+                    target_user = (
+                        supabase.table("users")
+                        .select("id, phone_number, chat_id")
+                        .eq("phone_number", phone_number)
+                        .maybe_single()
+                        .execute()
+                    )
+
+                    if not target_user or not target_user.data:
+                        requests.post(
+                            f"{TELEGRAM_API_URL}/sendMessage",
+                            json={
+                                "chat_id": chat_id,
+                                "text": (
+                                    f"❌ <b>Wrong Phone Number</b>\n\n"
+                                    f"The phone number associated with this link (<b>{phone_number}</b>) is not registered in our database.\n\n"
+                                    f"Please check your Profile at <a href=\"{SITE_URL}/profile\">{SITE_URL}/profile</a> to ensure your phone number is saved correctly."
+                                ),
+                                "parse_mode": "HTML",
+                            },
+                            timeout=10,
+                        )
+                        return {"status": "phone_not_found"}
+
+                    # Check if this Telegram account is already linked to a DIFFERENT phone number
+                    existing_user = (
+                        supabase.table("users")
+                        .select("id, phone_number, chat_id")
+                        .eq("chat_id", str(chat_id))
+                        .maybe_single()
+                        .execute()
+                    )
+
+                    if existing_user and existing_user.data:
+                        existing_phone = existing_user.data.get("phone_number")
+                        if existing_phone and existing_phone != phone_number:
+                            requests.post(
+                                f"{TELEGRAM_API_URL}/sendMessage",
+                                json={
+                                    "chat_id": chat_id,
+                                    "text": (
+                                        f"❌ <b>Wrong Phone Number / Account Mismatch</b>\n\n"
+                                        f"Your Telegram account is currently connected to <b>{existing_phone}</b>, but you are trying to link it to <b>{phone_number}</b>.\n\n"
+                                        f"• If you want to connect to <b>{phone_number}</b>, send <code>/unlink</code> first to disconnect this Telegram account, then click the link again.\n"
+                                        f"• Or make sure you are using the Telegram account registered with that phone number."
+                                    ),
+                                    "parse_mode": "HTML",
+                                },
+                                timeout=10,
+                            )
+                            return {"status": "phone_mismatch"}
+
+                        if existing_phone and existing_phone == phone_number:
+                            requests.post(
+                                f"{TELEGRAM_API_URL}/sendMessage",
+                                json={
+                                    "chat_id": chat_id,
+                                    "text": (
+                                        f"✅ <b>Already Connected!</b>\n\n"
+                                        f"Your Telegram account is already linked to <b>{phone_number}</b>.\n\n"
+                                        f"Daily news will be sent to you at 7:00 AM every day based on your selected topics."
+                                    ),
+                                    "parse_mode": "HTML",
+                                },
+                                timeout=10,
+                            )
+                            return {"status": "already_linked"}
 
                     # Link chat_id to user directly in Supabase
                     try:
@@ -273,12 +330,28 @@ def telegram_webhook(update: dict):
                         print(f"[save_chat_id] Successfully updated chat_id in Supabase for {phone_number}")
                     except Exception as e:
                         print(f"[save_chat_id] Supabase update error: {e}")
+                        requests.post(
+                            f"{TELEGRAM_API_URL}/sendMessage",
+                            json={"chat_id": chat_id, "text": "⚠️ Server error updating connection. Please try again."},
+                            timeout=10,
+                        )
+                        return {"status": "db_error"}
+
+                    # Mark token as used
+                    supabase.table("telegram_tokens").update({"used": True}).eq(
+                        "token", token_or_phone
+                    ).execute()
 
                     requests.post(
                         f"{TELEGRAM_API_URL}/sendMessage",
                         json={
                             "chat_id": chat_id,
-                            "text": f"✅ Successfully linked to {phone_number}!\n\nYou'll now receive news updates here.",
+                            "text": (
+                                f"✅ <b>Successfully linked to {phone_number}!</b>\n\n"
+                                f"You will now receive your daily personalized news summaries here at 7:00 AM.\n\n"
+                                f"Type <b>/topics</b> to view your active news topics."
+                            ),
+                            "parse_mode": "HTML",
                         },
                         timeout=10,
                     )
@@ -296,7 +369,7 @@ def telegram_webhook(update: dict):
                     )
                     return {"status": "error"}
 
-            # Fallback: manual phone linking
+            # Case B: Fallback manual phone linking
             phone_number = token_or_phone
             try:
                 check = (
@@ -321,14 +394,42 @@ def telegram_webhook(update: dict):
                     json={
                         "chat_id": chat_id,
                         "text": (
-                            f"❌ The phone number *{phone_number}* is not registered.\n\n"
-                            f"Please sign in first:\n{SITE_URL}"
+                            f"❌ <b>Wrong Phone Number</b>\n\n"
+                            f"The phone number <b>{phone_number}</b> is not registered in our database.\n\n"
+                            f"Please sign in first at:\n{SITE_URL}"
                         ),
-                        "parse_mode": "Markdown",
+                        "parse_mode": "HTML",
                     },
                     timeout=10,
                 )
                 return {"status": "phone_not_found"}
+
+            # Check if this Telegram account is already linked to another number
+            existing_user = (
+                supabase.table("users")
+                .select("id, phone_number, chat_id")
+                .eq("chat_id", str(chat_id))
+                .maybe_single()
+                .execute()
+            )
+
+            if existing_user and existing_user.data:
+                existing_phone = existing_user.data.get("phone_number")
+                if existing_phone and existing_phone != phone_number:
+                    requests.post(
+                        f"{TELEGRAM_API_URL}/sendMessage",
+                        json={
+                            "chat_id": chat_id,
+                            "text": (
+                                f"❌ <b>Wrong Phone Number / Account Mismatch</b>\n\n"
+                                f"Your Telegram account is currently connected to <b>{existing_phone}</b>, but you are trying to link it to <b>{phone_number}</b>.\n\n"
+                                f"To link to <b>{phone_number}</b>, send <code>/unlink</code> first, then try again."
+                            ),
+                            "parse_mode": "HTML",
+                        },
+                        timeout=10,
+                    )
+                    return {"status": "phone_mismatch"}
 
             # Save chat_id directly in Supabase
             try:
@@ -339,12 +440,39 @@ def telegram_webhook(update: dict):
 
             requests.post(
                 f"{TELEGRAM_API_URL}/sendMessage",
-                json={"chat_id": chat_id, "text": "✅ Linked successfully!"},
+                json={"chat_id": chat_id, "text": "✅ <b>Linked successfully!</b>", "parse_mode": "HTML"},
                 timeout=10,
             )
             return {"status": "linked"}
 
-        # No parameter provided - show welcome only if not already linked
+        # No parameter provided - check if already linked
+        try:
+            existing_user = (
+                supabase.table("users")
+                .select("phone_number")
+                .eq("chat_id", str(chat_id))
+                .maybe_single()
+                .execute()
+            )
+
+            if existing_user and existing_user.data:
+                requests.post(
+                    f"{TELEGRAM_API_URL}/sendMessage",
+                    json={
+                        "chat_id": chat_id,
+                        "text": (
+                            f"✅ You're already connected to TAMDAN!\n\n"
+                            f"Linked phone number: <b>{existing_user.data['phone_number']}</b>\n\n"
+                            f"You'll receive news updates here automatically at 7:00 AM every day based on your selected topics.\n\n"
+                            f"Type <b>/topics</b> to view your topics, or <b>/unlink</b> to disconnect this account."
+                        ),
+                        "parse_mode": "HTML",
+                    },
+                    timeout=10,
+                )
+                return {"status": "already_linked"}
+        except Exception as e:
+            print(f"Error checking existing user: {e}")
         requests.post(
             f"{TELEGRAM_API_URL}/sendMessage",
             json={
@@ -371,8 +499,9 @@ def telegram_webhook(update: dict):
                 "text": (
                     "🤖 <b>TAMDAN News Bot Commands</b>\n\n"
                     "• <b>/topics</b> — View your active news topics\n"
-                    "• <b>/help</b> — Show this help message\n"
-                    "• <b>/start</b> — Check account connection status\n\n"
+                    "• <b>/start</b> — Check account connection status\n"
+                    "• <b>/unlink</b> — Disconnect this Telegram account\n"
+                    "• <b>/help</b> — Show this help message\n\n"
                     "📰 <b>About TAMDAN:</b>\n"
                     "We curate AI-summarized news digests every day at 7:00 AM based on your selected interests.\n\n"
                     f"🌐 Manage your topics & profile: <a href=\"{SITE_URL}\">{SITE_URL}</a>"
@@ -382,6 +511,54 @@ def telegram_webhook(update: dict):
             timeout=10,
         )
         return {"status": "help_sent"}
+
+    # -------- Handle /unlink --------
+    if cmd_lower in ["/unlink", "unlink"]:
+        try:
+            user_to_unlink = (
+                supabase.table("users")
+                .select("id, phone_number")
+                .eq("chat_id", str(chat_id))
+                .maybe_single()
+                .execute()
+            )
+
+            if not user_to_unlink or not user_to_unlink.data:
+                requests.post(
+                    f"{TELEGRAM_API_URL}/sendMessage",
+                    json={
+                        "chat_id": chat_id,
+                        "text": "ℹ️ This Telegram account is not currently linked to any TAMDAN account.",
+                    },
+                    timeout=10,
+                )
+                return {"status": "not_linked"}
+
+            old_phone = user_to_unlink.data.get("phone_number")
+            supabase.table("users").update({"chat_id": None}).eq("id", user_to_unlink.data["id"]).execute()
+
+            requests.post(
+                f"{TELEGRAM_API_URL}/sendMessage",
+                json={
+                    "chat_id": chat_id,
+                    "text": (
+                        f"✅ <b>Unlinked successfully!</b>\n\n"
+                        f"Your Telegram account has been disconnected from <b>{old_phone}</b>.\n\n"
+                        f"You can now connect this Telegram account to another phone number from the website: <a href=\"{SITE_URL}\">{SITE_URL}</a>"
+                    ),
+                    "parse_mode": "HTML",
+                },
+                timeout=10,
+            )
+            return {"status": "unlinked"}
+        except Exception as e:
+            print(f"Unlink error: {e}")
+            requests.post(
+                f"{TELEGRAM_API_URL}/sendMessage",
+                json={"chat_id": chat_id, "text": "⚠️ Failed to unlink account. Please try again."},
+                timeout=10,
+            )
+            return {"status": "error"}
 
     # -------- Handle /topics --------
     if cmd_lower in ["/topics", "/mytopics", "topics"]:
